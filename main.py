@@ -1786,7 +1786,7 @@ def weekly_metric_comparison(metric="direct", store=None, as_of=None):
         color = '🟢' if diff > 0 else '🔴' if diff < 0 else '⚪'
         if kind == "percent":
             return f'{color} <b>{sign}{diff:.2f} в.п.</b>'
-        pct = f'{sign}{diff / old * 100:.1f}%' if old else '— (нульова база)'
+        pct = f'{diff / old * 100:+.1f}%' if old > 0 else ('Вихід із мінуса' if old < 0 < new else 'немає бази для %')
         return f'{color} <b>{sign}{fmt(diff)} ({pct})</b>'
 
     old = calculate(previous_dates, store)
@@ -3756,27 +3756,178 @@ async def wow_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
         log.exception('Weekly metric comparison failed: %s', metric)
         await query.message.reply_text(f'❌ Не вдалося сформувати порівняння: {exc}')
 
+
+# Monthly comparisons: independent of weekly reporting.
+def mom_report(frames, old_month, new_month, mode, store=None):
+    starts = [datetime.strptime(m, '%Y-%m').date() for m in (old_month, new_month)]
+    lengths = [calendar.monthrange(d.year, d.month)[1] for d in starts]
+    cutoff = datetime.now(REPORT_TZ).date() - timedelta(days=1)
+    if mode == 'equal':
+        available = [max((datetime.strptime(k, '%Y-%m-%d').day for k in frames if k.startswith(m) and k <= cutoff.isoformat()), default=0) for m in (old_month,new_month)]
+        lengths = [min(*available, *lengths)] * 2
+    if min(lengths) <= 0:
+        raise ValueError('Немає завершених днів для порівняння.')
+    ends = [d + timedelta(days=n-1) for d,n in zip(starts,lengths)]
+    if max(ends) > cutoff:
+        raise ValueError('Повний місяць ще не завершено.')
+    names = [store] if store else STORE_ORDER
+    snapshots = []
+    quality = []
+    for start,end in zip(starts,ends):
+        frame = frames.get(end.isoformat())
+        if frame is None:
+            raise ValueError(f'Немає зрізу за {end:%d.%m.%Y}. Виконай /sync.')
+        frame = frame[frame.store.isin(names)]
+        cols = ['cumulative_'+m for m in WEEK_METRICS]
+        if set(frame.store) != set(names) or frame[cols].isna().any().any():
+            raise ValueError(f'Неповні продажі за {end:%d.%m.%Y}.')
+        snapshots.append(frame)
+        parts = []
+        for i in range((end-start).days+1):
+            f = frames.get((start+timedelta(days=i)).isoformat())
+            if f is None: break
+            f = f[f.store.isin(names)]
+            qcols = ['traffic','pudo','receipts','quality_sales','estimated_items']
+            if set(f.store) != set(names) or any(c not in f for c in qcols) or f[qcols].isna().any().any(): break
+            parts.append(f)
+        quality.append(pd.concat(parts,ignore_index=True) if len(parts)==(end-start).days+1 else None)
+    plans = [load_monthly_plans(m) for m in (old_month,new_month)]
+    def change(label,a,b,kind='money'):
+        if a is None or b is None or pd.isna(a) or pd.isna(b): return f'⚪ {label}: немає бази'
+        diff=b-a; icon='🟢' if diff>0 else '🔴' if diff<0 else '⚪'
+        if kind=='points': return f'{icon} {label}: {a:.2f}% → {b:.2f}% | {diff:+.2f} в.п.'
+        fmtval = fmt if kind=='money' else lambda x:f'{x:.2f}'
+        pct=f'{diff/a*100:+.1f}%' if a>0 else ('Вихід із мінуса' if a<0<b else 'немає бази для %')
+        return f'{icon} {label}: {fmtval(a)} → {fmtval(b)} | {diff:+,.2f} ({pct})'
+    def block(selected):
+        fs=[f[f.store.isin(selected)] for f in snapshots]
+        sums=[{m:f['cumulative_'+m].sum() for m in WEEK_METRICS} for f in fs]
+        lines=[change(label,sums[0][m],sums[1][m]) for m,label in WEEK_METRICS.items()]
+        for m,label in [('direct','Частка прямих'),('pickup','Частка пікап'),('accessories','Частка аксесуарів'),('services','Частка послуг')]:
+            vals=[v[m]/v['sales']*100 if v['sales']>0 else None for v in sums]
+            lines.append(change(label,*vals,'points'))
+        if all(q is not None for q in quality):
+            qs=[quality_summary(q[q.store.isin(selected)]) for q in quality]
+            for key,kind in [('КОП, %','points'),('Середній чек, $','money'),('КТЧ ≈','ratio')]: lines.append(change(key,qs[0][key],qs[1][key],kind))
+        else: lines.append('⚪ Якісні: бракує повних денних звітів.')
+        for m,label in PLAN_COLUMNS.items():
+            targets=[]
+            for f,p in zip(fs,plans):
+                vals=[p.loc[row.store,m] if row.store in p.index else None for _,row in f.iterrows()]
+                targets.append(sum(vals) if all(v is not None and pd.notna(v) for v in vals) else None)
+            lines.append(change(label,*targets))
+            execution=[v[m]/t*100 if t is not None and t>0 else None for v,t in zip(sums,targets)]
+            trends=[e*calendar.monthrange(d.year,d.month)[1]/d.day if e is not None else None for e,d in zip(execution,ends)]
+            lines.append(change('Виконання '+label.lower(),*execution,'points'))
+            lines.append(change('Тренд '+label.lower(),*trends,'points'))
+        return lines
+    lines=['📊 МІСЯЦЬ ДО МІСЯЦЯ',store or 'Весь регіон',*(f'{a:%d.%m.%Y}–{b:%d.%m.%Y}' for a,b in zip(starts,ends)), 'Однакові завершені дні' if mode=='equal' else 'Повні календарні місяці','',*block(names)]
+    if not store:
+        for name in names: lines.extend(['', '🏬 '+name,*block([name])])
+    return '\n'.join(lines)
+
+async def mom_cmd(update,context):
+    if not is_owner(update) or update.effective_chat.type!='private': return
+    frames=await asyncio.to_thread(daily_frames)
+    months=sorted({k[:7] for k in frames},reverse=True)
+    if len(months)<2:
+        await update.effective_message.reply_text('Для /mom потрібні дані за два місяці. Виконай /sync після завантаження грудня.')
+        return
+    await update.effective_message.reply_text('📊 Місяць до місяця — обери новіший місяць:',reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(m,callback_data='mom:new:'+m)] for m in months[:-1]]))
+
+async def mom_choice(update,context):
+    q=update.callback_query
+    if not is_owner(update) or update.effective_chat.type!='private':
+        await q.answer('Немає доступу',show_alert=True); return
+    await q.answer()
+    _,action,*args=q.data.split(':')
+    if action=='new':
+        new=args[0]; frames=await asyncio.to_thread(daily_frames)
+        months=sorted({k[:7] for k in frames if k[:7]<new},reverse=True)
+        await q.edit_message_text('Обери базовий місяць:',reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(m,callback_data=f'mom:old:{m}:{new}')] for m in months])); return
+    old,new=args[:2]
+    if action=='old':
+        await q.edit_message_text('Обери період:',reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('Однакові завершені дні',callback_data=f'mom:mode:{old}:{new}:equal')],[InlineKeyboardButton('Повні місяці',callback_data=f'mom:mode:{old}:{new}:full')]])); return
+    mode=args[2]
+    if action=='mode':
+        buttons=[[InlineKeyboardButton('Весь регіон',callback_data=f'mom:run:{old}:{new}:{mode}:all')]]
+        buttons += [[InlineKeyboardButton(n,callback_data=f'mom:run:{old}:{new}:{mode}:{i}')] for i,n in enumerate(STORE_ORDER)]
+        await q.edit_message_text('Обери магазин або регіон:',reply_markup=InlineKeyboardMarkup(buttons)); return
+    try:
+        store=None if args[3]=='all' else STORE_ORDER[int(args[3])]
+        frames=await asyncio.to_thread(daily_frames)
+        report=await asyncio.to_thread(mom_report,frames,old,new,mode,store)
+        chunk=''
+        for line in report.splitlines():
+            if len(chunk)+len(line)>2800:
+                await q.message.reply_text(bold_report_percentages(chunk),parse_mode='HTML'); chunk=''
+            chunk+=line+'\n'
+        if chunk: await q.message.reply_text(bold_report_percentages(chunk),parse_mode='HTML')
+    except Exception as exc:
+        log.exception('Monthly comparison failed')
+        await q.message.reply_text(f'Не вдалося сформувати звіт: {exc}')
+
+
+MENU_SECTIONS = {
+    "reports": ("📊 Продажі та звіти", [("day", "Звіт за день"), ("weeks", "Тиждень за номером"), ("report", "Останній звіт регіону"), ("store", "Магазин за місяць")]),
+    "compare": ("📈 Порівняння", [("wow", "Тиждень до тижня — 8 показників"), ("week", "Повні календарні тижні"), ("mom", "Місяць до місяця"), ("yoy", "Оборот рік до року")]),
+    "plans": ("🎯 Плани та тренди", [("mini", "Міні-звіт 95/100/110%"), ("store", "План, факт і тренд магазину"), ("forecast", "Прогноз вибраної категорії")]),
+    "products": ("📦 Фокуси та категорії", [("focus", "Фокуси + категорії"), ("categories", "Аналітика категорій")]),
+    "data": ("🔄 Управління даними", [("sync", "Оновити продажі, якісні, плани і фокуси"), ("catsync", "Оновити категорії"), ("status", "Статус даних"), ("dates", "Збережені дати")]),
+    "tests": ("⚙️ Налаштування та тести", [("test", "Приватний перегляд звітів"), ("group_test", "Тест відправки у групу"), ("group_week_test", "Тест тижневого звіту"), ("group_month_test", "Тест місячного звіту"), ("interim_test", "Тест проміжкового звіту"), ("group_here", "ID групи"), ("help", "Допомога")]),
+}
+
+
+def navigation_markup(section=None):
+    if section is None:
+        rows = [[InlineKeyboardButton(label, callback_data="nav:section:" + key)] for key, (label, _) in MENU_SECTIONS.items()]
+    else:
+        rows = [[InlineKeyboardButton(label, callback_data="nav:run:" + cmd)] for cmd, label in MENU_SECTIONS[section][1]]
+        rows.append([InlineKeyboardButton("⬅️ Головне меню", callback_data="nav:home")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def navigation_menu(update, context):
+    if not is_owner(update):
+        return
+    await update.effective_message.reply_text("📊 MOYO | Центральний регіон\nОбери розділ 👇", reply_markup=navigation_markup())
+
+
+async def navigation_callback(update, context):
+    q = update.callback_query
+    if not is_owner(update):
+        await q.answer("Доступ лише власнику.", show_alert=True)
+        return
+    await q.answer()
+    if q.data == "nav:home":
+        await q.edit_message_text("📊 MOYO | Центральний регіон\nОбери розділ 👇", reply_markup=navigation_markup())
+        return
+    _, action, value = q.data.split(":", 2)
+    if action == "section" and value in MENU_SECTIONS:
+        await q.edit_message_text(MENU_SECTIONS[value][0], reply_markup=navigation_markup(value))
+        return
+    handlers = {"day": day_cmd, "weeks": weeks_cmd, "report": report_cmd, "store": store_cmd,
+                "wow": wow_menu, "week": week_cmd, "mom": mom_cmd, "yoy": yoy_cmd,
+                "mini": mini_trend_cmd, "forecast": forecast_cmd, "focus": focus_cmd,
+                "categories": categories_cmd, "sync": sync_cmd, "catsync": categories_sync_cmd,
+                "status": status, "dates": dates_cmd, "test": private_test_menu,
+                "group_test": group_test, "group_week_test": group_week_test,
+                "group_month_test": group_month_test, "interim_test": interim_test,
+                "group_here": group_here, "help": help_cmd}
+    if action != "run" or value not in handlers:
+        return
+    proxy = SimpleNamespace(message=q.message, effective_message=q.message,
+                            effective_user=update.effective_user, effective_chat=update.effective_chat,
+                            callback_query=None, update_id=update.update_id)
+    context.args = []
+    await handlers[value](proxy, context)
+
+
 async def setup_commands(app):
     await app.bot.set_my_commands([
-        BotCommand("focus", "🎯 Фокуси + категорії"),
-        BotCommand("wow", "8 показників: тиждень до тижня"),
-        BotCommand("mini", "Міні-звіт: тренд і розрив до 95/100/110%"),
-        BotCommand("categories", "Категорії: ієрархія та порівняння"),
-        BotCommand("direct_wow", "Вибір порівняння тиждень до тижня"),
-        BotCommand("group_test", "Тест відправки у групу"),
-        BotCommand("interim_test", "Тест проміжкового звіту 1С"),
-        BotCommand("group_here", "Дізнатись ID групи"),
-        BotCommand("sync", "Оновити дані з Google Таблиць"),
-        BotCommand("day", "Обрати дату та магазин або регіон"),
-        BotCommand("weeks", "Тиждень за номером без порівняння"),
-        BotCommand("week", "Порівняння календарних тижнів Пн–Нд"),
-        BotCommand("store", "Магазин за місяць: план, факт і тренд"),
-        BotCommand("report", "Останній звіт і тренд регіону"),
-        BotCommand("dates", "Збережені дати та кількість магазинів"),
-        BotCommand("status", "Дата останнього звіту"),
+        BotCommand("menu", "📋 Головне меню"),
+        BotCommand("sync", "🔄 Оновити дані"),
         BotCommand("cancel", "Скасувати введення дати"),
-        BotCommand("help", "Як завантажувати звіти"),
-        BotCommand("start", "Початок роботи"),
     ])
 
 async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -4085,18 +4236,22 @@ def main():
     app.add_handler(CallbackQueryHandler(categories_callback, pattern=r"^cat:(store|source|cat|page|back|report|period|periodpick|periodpage|periodback|forecast):"))
     app.add_handler(CommandHandler("mini", mini_trend_cmd))
     app.add_handler(CallbackQueryHandler(mini_trend_choice, pattern=r"^mini:(all|[0-9]+)$"))
+    app.add_handler(CommandHandler("mom", mom_cmd))
+    app.add_handler(CallbackQueryHandler(mom_choice, pattern=r"^mom:(new|old|mode|run):"))
     app.add_handler(CommandHandler("wow", wow_menu))
     app.add_handler(CommandHandler("direct_wow", wow_menu))
     app.add_handler(CallbackQueryHandler(wow_choice, pattern=r"^(wm:(services|accessories|direct|sales|pickup|conversion|ktc|average)|ws:(all|back|[0-9]+))$"))
     app.add_handler(CommandHandler("yoy", yoy_cmd))
     app.add_handler(CommandHandler("test", private_test_menu))
-    app.add_handler(CallbackQueryHandler(private_test_selected, pattern=r"^private_test:(day|month|week|interim)$"))
+    app.add_handler(CallbackQueryHandler(private_test_selected, pattern=r"^private_test:(day|month|week|interim|yoy)$"))
     app.add_handler(CommandHandler("group_here", group_here))
     app.add_handler(CommandHandler("group_test", group_test))
     app.add_handler(CommandHandler("interim_test", interim_test))
     app.add_handler(CommandHandler("group_week_test", group_week_test))
     app.add_handler(CommandHandler("group_month_test", group_month_test))
-    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("start", navigation_menu))
+    app.add_handler(CommandHandler("menu", navigation_menu))
+    app.add_handler(CallbackQueryHandler(navigation_callback, pattern=r"^nav:(home$|section:|run:)"))
     app.add_handler(CommandHandler("help", help_cmd))
     app.add_handler(CommandHandler("status", status))
     app.add_handler(CommandHandler("sync", sync_cmd, block=False))
