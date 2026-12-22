@@ -2794,12 +2794,12 @@ def focus_dashboard(data, start, end, old_start=None, old_end=None, compact=True
     def pair(metric):
         old = focus_total(data, metric, old_start, old_end) if old_start else None
         new = focus_total(data, metric, start, end)
-        change = (new-old)/old*100 if new is not None and old is not None and old>0 else None
+        change = (new-old)/old*100 if new is not None and old is not None and old>0 else (0.0 if old == new == 0 else None)
         return old,new,change
     rows = [(name,unit,pair(name),pair(name+' · сума')) for name,unit in names.items()]
     groups = [('ФОКУСНІ ТОВАРИ',[r for r in rows if r[1]!='$' and r[0] not in ('Android','Самсунг','Айфон','Ноутбуки','Реф Епл','Реф Самсунг')]),('СМАРТФОНИ ТА НОУТБУКИ',[r for r in rows if r[1]!='$' and r[0] in ('Android','Самсунг','Айфон','Ноутбуки','Реф Епл','Реф Самсунг')]),('ФІНАНСОВІ ПОКАЗНИКИ',[r for r in rows if r[1]=='$'])]
     groups=[(t,r) for t,r in groups if r]
-    W=1800 if compact else 2200; H=390+len(rows)*53+len(groups)*90+220
+    W=1800 if compact else 2200; H=390+len(rows)*53+len(groups)*110+220
     im=Image.new('RGB',(W,H),'#e7f2ff'); d=ImageDraw.Draw(im); fonts={}
     navy='#08294f'
     def text(x,y,v,n=25,b=False,c=navy,a='la'):
@@ -2811,23 +2811,32 @@ def focus_dashboard(data, start, end, old_start=None, old_end=None, compact=True
     def color(v): return '#008344' if v is not None and v>0 else '#bd1830' if v is not None and v<0 else '#526479'
     def period(a,b): return '—' if a is None else a.strftime('%d.%m.%y') if a==b else f'{a:%d.%m.%y}–{b:%d.%m.%y}'
     def delta(p): return p[1]-p[0] if p[0] is not None and p[1] is not None else None
-    def pill(x,y,v):
-        rect(x-77,y-4,x+77,y+33,'#ddf4e7' if v is not None and v>0 else '#fce3e7' if v is not None and v<0 else '#e8eef4')
-        text(x,y,f'{v:+.1f}%' if v is not None else '—',23,True,color(v),'ma')
+    def pill(x,y,p,unit):
+        v=p[2]; diff=delta(p)
+        label = 'Н/Д' if diff is None else f'{v:+.1f}%' if v is not None and v != 0 else '0.0%' if v == 0 else f'+{val(diff)} {unit}' if diff>0 else f'{val(diff)} {unit}'
+        rect(x-77,y-4,x+77,y+33,'#ddf4e7' if diff is not None and diff>0 else '#fce3e7' if diff is not None and diff<0 else '#e8eef4')
+        n=23
+        while n>12:
+            k=(n,True)
+            if k not in fonts: fonts[k]=ImageFont.truetype(font_manager.findfont(font_manager.FontProperties(family='DejaVu Sans',weight='bold')),n)
+            if fonts[k].getlength(label)<=144: break
+            n-=1
+        text(x,y,label,n,True,color(diff),'ma')
     rect(12,12,W-12,112,navy); text(30,25,'MOYO | ЗВЕДЕНИЙ ЗВІТ — ФОКУСИ',38,True,'white')
     text(30,77,f'РЕГІОН — ЦЕНТР  •  {period(start,end)}',24,False,'white')
     text(30,125,f'Порівняння: {period(old_start,old_end)} → {period(start,end)}' if old_start else 'Продажі за обраний період',25,True)
     ranked=[r for r in rows if r[2][2] is not None]
-    up=sum(r[2][2]>0 for r in ranked); down=sum(r[2][2]<0 for r in ranked)
-    cards=[('НАПРЯМКИ',len(rows),navy),('ЗРОСТАННЯ',up,'#008344'),('ПАДІННЯ',down,'#bd1830'),('БЕЗ ЗМІН / БЕЗ БАЗИ',len(rows)-up-down,'#526479')]
-    cw=(W-40)//4
+    up=sum(delta(r[2]) is not None and delta(r[2])>0 for r in rows); down=sum(delta(r[2]) is not None and delta(r[2])<0 for r in rows)
+    same=sum(delta(r[2])==0 for r in rows); missing=len(rows)-up-down-same
+    cards=[('НАПРЯМКИ',len(rows),navy),('ЗРОСТАННЯ',up,'#008344'),('ПАДІННЯ',down,'#bd1830'),('БЕЗ ЗМІН',same,'#526479'),('НЕМАЄ ДАНИХ',missing,'#526479')]
+    cw=(W-40)//5
     for i,(label,v,c) in enumerate(cards):
         x=12+i*cw; rect(x,170,x+cw-8,280,'white'); text(x+18,182,label,22,True); text(x+18,217,v,39,True,c)
-    text(30,295,'Динаміка напрямків: шт. або $ для фінансових показників.  — немає даних / бази для %.',22)
+    text(30,295,'Динаміка напрямків: шт. або $ для фінансових показників.  Н/Д — немає даних; з нуля — абсолютний приріст.',22)
     y=340
     for title,items in groups:
         financial=title=='ФІНАНСОВІ ПОКАЗНИКИ'
-        rect(12,y,W-12,y+82,navy); text(30,y+9,title,25,True,'white')
+        rect(12,y,W-12,y+100,navy); text(30,y+9,title,25,True,'white')
         headers=['Напрямок']; keys=[]
         for label in (['Сума, $'] if financial else ['Шт.','Сума, грн']):
             for idx,lab in [(0,period(old_start,old_end)),(1,period(start,end))]+([] if compact else [(3,'Δ')])+[(2,'Δ %')]:
@@ -2839,15 +2848,20 @@ def focus_dashboard(data, start, end, old_start=None, old_end=None, compact=True
             if " · " in h:
                 label, dates = h.split(" · ", 1)
                 text(x,y+34,label,17,True,"white","ma")
-                text(x,y+57,dates,15,True,"white","ma")
+                if len(dates)>12:
+                    first,last=dates.split('–',1)
+                    text(x,y+53,first+' –',20,True,"white","ma")
+                    text(x,y+76,last,20,True,"white","ma")
+                else:
+                    text(x,y+60,dates,20,True,"white","ma")
             else:
                 text(x,y+49,h,17,True,"white","ma")
-        y+=86
+        y+=104
         for i,(name,unit,q,m) in enumerate(items):
             rect(12,y,W-12,y+50,'white' if i%2 else '#f1f8fd'); text(30,y+12,name,23,True)
             for x,(label,idx) in zip(xs,keys):
                 p=q if label in ('Шт.','Сума, $') else m
-                if idx==2: pill(x,y+13,p[2])
+                if idx==2: pill(x,y+13,p, 'шт.' if label=='Шт.' else '$' if financial else 'грн')
                 else: text(x,y+12,val(delta(p) if idx==3 else p[idx]),23,idx==1,navy,'ma')
             y+=53
         y+=4
