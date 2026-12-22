@@ -1311,8 +1311,22 @@ def focus_month(value):
     return None
 
 
-def parse_focus_sheets(sheets):
+def parse_focus_sheets(sheets, warnings=None):
+    warnings = warnings if warnings is not None else []
     result = {}
+    conflicts = set()
+
+    def add_record(identity, record, title):
+        if identity in conflicts:
+            return
+        if identity in result:
+            if result[identity] == record:
+                return
+            conflicts.add(identity)
+            result.pop(identity)
+            warnings.append(f"{title}: {identity[0]} за {identity[1]} — різні значення в дублях; пропущено.")
+            return
+        result[identity] = record
     found = set()
     for title, rows in sheets.items():
         key = title.strip()
@@ -1358,9 +1372,7 @@ def parse_focus_sheets(sheets):
                     if not math.isfinite(quantity) or (unit == "шт." and not quantity.is_integer()):
                         raise ValueError(f"Фокуси: {title}, {date} — перевір кількість.")
                     identity = (category, date)
-                    if identity in result:
-                        raise ValueError(f"Фокуси: повтор {category} за {date}.")
-                    result[identity] = (date, category, unit, quantity)
+                    add_record(identity, (date, category, unit, quantity), title)
                     # The adjacent column contains the monetary amount on tabs
                     # where it is filled. Its header is the month, not "Сума".
                     amount_raw = values[c+2] if c+2 < len(values) else None
@@ -1374,9 +1386,7 @@ def parse_focus_sheets(sheets):
                         if not math.isfinite(amount):
                             raise ValueError(f"Фокуси: {title}, {date} — сума не є скінченним числом.")
                         amount_identity = (category + " · сума", date)
-                        if amount_identity in result:
-                            raise ValueError(f"Фокуси: повтор суми {category} за {date}.")
-                        result[amount_identity] = (date, category + " · сума", "грн", amount)
+                        add_record(amount_identity, (date, category + " · сума", "грн", amount), title)
     # Removed/renamed optional tabs must not stop the whole sync.
     if "ЕЗ" not in found:
         raise ValueError("Фокуси: не знайдено вкладку ЕЗ (потрібна для визначення останньої дати).")
@@ -1421,7 +1431,8 @@ def _sync_focus_google():
         titles = list(sheets)
         rows = google_batch(session, FOCUS_SHEET_ID, [sheet_range(t) + '!A1:ZZ40' for t in titles])
         sheets = dict(zip(titles, rows))
-    records, cutoff = parse_focus_sheets(sheets)
+    warnings = []
+    records, cutoff = parse_focus_sheets(sheets, warnings)
     conn = focus_db()
     try:
         with conn:
@@ -1429,7 +1440,14 @@ def _sync_focus_google():
             conn.executemany("INSERT INTO focus_reports VALUES (?, ?, ?, ?)", records)
     finally:
         conn.close()
-    return f"Фокуси + категорії: {len(records)} записів, дані до {cutoff}. Перегляд — /focus."
+    message = f"Фокуси + категорії: {len(records)} записів, дані до {cutoff}. Перегляд — /focus."
+    if warnings:
+        message += "\n⚠️ Конфлікти даних: " + str(len(warnings)) + "\n" + "\n".join(warnings[:8])
+        if len(warnings) > 8:
+            message += "\nРешта конфліктів — у журналі Railway."
+        for warning in warnings:
+            log.warning(warning)
+    return message
 
 
 def focus_data():
@@ -2766,45 +2784,70 @@ async def yoy_cmd(update, context):
 
 
 # Private-only interactive preview. Does not touch scheduled-send state.
-def focus_dashboard(data, start, end, old_start=None, old_end=None):
+def focus_dashboard(data, start, end, old_start=None, old_end=None, compact=True):
     from PIL import Image, ImageDraw, ImageFont
     from matplotlib import font_manager
-    rows = []
-    names = dict((name, unit) for (name, _), (unit, _) in data.items() if not name.endswith(' · сума'))
-    for name, unit in names.items():
-        for metric, u, _ in focus_metrics(name, unit, data, start, end):
-            new = focus_total(data, metric, start, end)
-            old = focus_total(data, metric, old_start, old_end) if old_start else None
-            change = (new-old)/old*100 if new is not None and old is not None and old>0 else None
-            rows.append((metric, u, old, new, change))
-    W=1500; H=270+len(rows)*48+230
-    im=Image.new('RGB',(W,H),'#e7f2ff'); d=ImageDraw.Draw(im)
-    fonts={}
-    def text(x,y,v,n=25,b=False,c='#08294f',a='la'):
+    names = {name: unit for (name, _), (unit, _) in data.items() if not name.endswith(' · сума')}
+    def pair(metric):
+        old = focus_total(data, metric, old_start, old_end) if old_start else None
+        new = focus_total(data, metric, start, end)
+        change = (new-old)/old*100 if new is not None and old is not None and old>0 else None
+        return old,new,change
+    rows = [(name,unit,pair(name),pair(name+' · сума')) for name,unit in names.items()]
+    groups = [('ФОКУСНІ ТОВАРИ',[r for r in rows if r[1]!='$' and r[0] not in ('Android','Самсунг','Айфон','Ноутбуки','Реф Епл','Реф Самсунг')]),('СМАРТФОНИ ТА НОУТБУКИ',[r for r in rows if r[1]!='$' and r[0] in ('Android','Самсунг','Айфон','Ноутбуки','Реф Епл','Реф Самсунг')]),('ФІНАНСОВІ ПОКАЗНИКИ',[r for r in rows if r[1]=='$'])]
+    groups=[(t,r) for t,r in groups if r]
+    W=1800 if compact else 2200; H=390+len(rows)*53+len(groups)*90+220
+    im=Image.new('RGB',(W,H),'#e7f2ff'); d=ImageDraw.Draw(im); fonts={}
+    navy='#08294f'
+    def text(x,y,v,n=25,b=False,c=navy,a='la'):
         k=(n,b)
         if k not in fonts: fonts[k]=ImageFont.truetype(font_manager.findfont(font_manager.FontProperties(family='DejaVu Sans',weight='bold' if b else 'normal')),n)
         d.text((x,y),str(v),font=fonts[k],fill=c,anchor=a)
     def rect(x,y,x2,y2,c): d.rounded_rectangle((x,y,x2,y2),radius=12,fill=c)
     def val(v): return '—' if v is None else f'{v:,.0f}'.replace(',',' ')
     def color(v): return '#008344' if v is not None and v>0 else '#bd1830' if v is not None and v<0 else '#526479'
-    rect(12,12,W-12,112,'#08294f'); text(30,25,'MOYO | ЗВЕДЕНИЙ ЗВІТ — ФОКУСИ',38,True,'white')
-    text(30,77,f'РЕГІОН — ЦЕНТР  •  {start:%d.%m.%Y} – {end:%d.%m.%Y}',23,False,'white')
-    text(30,130,f'База: {old_start:%d.%m.%Y} – {old_end:%d.%m.%Y}' if old_start else 'Факт за обраний період',25,True)
-    text(30,170,f'Напрямків: {len(names)}  •  — немає повних даних або бази для %',22)
-    rect(12,210,W-12,260,'#08294f')
-    for x,t in [(30,'Напрямок'),(660,'Од.'),(900,'База'),(1130,'Факт'),(1320,'Δ'),(1470,'Δ %')]: text(x,223,t,23,True,'white','ra' if x>=900 else 'la')
-    for i,(name,u,old,new,ch) in enumerate(rows):
-        y=270+i*48; rect(12,y,W-12,y+46,'white' if i%2 else '#f1f8fd')
-        text(30,y+9,name[:38],23,True); text(660,y+9,u,23)
-        text(900,y+9,val(old),23,a='ra'); text(1130,y+9,val(new),23,True,a='ra')
-        text(1320,y+9,val(new-old) if new is not None and old is not None else '—',23,a='ra')
-        text(1470,y+9,f'{ch:+.1f}%' if ch is not None else '—',23,True,color(ch),'ra')
-    y=280+len(rows)*48
-    ranked=[r for r in rows if not r[0].endswith(' · сума') and r[4] is not None]
-    for x,title,items in [(12,'ТОП-3 • ЗРОСТАННЯ',sorted([r for r in ranked if r[4]>0],key=lambda r:-r[4])[:3]),(755,'АНТИТОП-3 • ПАДІННЯ',sorted([r for r in ranked if r[4]<0],key=lambda r:r[4])[:3])]:
-        rect(x,y,x+730,y+185,'white'); text(x+18,y+12,title,25,True)
-        for j,r in enumerate(items): text(x+18,y+55+j*37,f'{r[0][:25]}  {r[4]:+.1f}%',23,True,color(r[4]))
-    buf=io.BytesIO(); im.save(buf,format='PNG'); buf.seek(0); buf.name='moyo_focus.png'; return buf
+    def period(a,b): return '—' if a is None else a.strftime('%d.%m.%y') if a==b else f'{a:%d.%m.%y}–{b:%d.%m.%y}'
+    def delta(p): return p[1]-p[0] if p[0] is not None and p[1] is not None else None
+    def pill(x,y,v):
+        rect(x-77,y-4,x+77,y+33,'#ddf4e7' if v is not None and v>0 else '#fce3e7' if v is not None and v<0 else '#e8eef4')
+        text(x,y,f'{v:+.1f}%' if v is not None else '—',23,True,color(v),'ma')
+    rect(12,12,W-12,112,navy); text(30,25,'MOYO | ЗВЕДЕНИЙ ЗВІТ — ФОКУСИ',38,True,'white')
+    text(30,77,f'РЕГІОН — ЦЕНТР  •  {period(start,end)}',24,False,'white')
+    text(30,125,f'Порівняння: {period(old_start,old_end)} → {period(start,end)}' if old_start else 'Продажі за обраний період',25,True)
+    ranked=[r for r in rows if r[2][2] is not None]
+    up=sum(r[2][2]>0 for r in ranked); down=sum(r[2][2]<0 for r in ranked)
+    cards=[('НАПРЯМКИ',len(rows),navy),('ЗРОСТАННЯ',up,'#008344'),('ПАДІННЯ',down,'#bd1830'),('БЕЗ ЗМІН / БЕЗ БАЗИ',len(rows)-up-down,'#526479')]
+    cw=(W-40)//4
+    for i,(label,v,c) in enumerate(cards):
+        x=12+i*cw; rect(x,170,x+cw-8,280,'white'); text(x+18,182,label,22,True); text(x+18,217,v,39,True,c)
+    text(30,295,'Динаміка напрямків: шт. або $ для фінансових показників.  — немає даних / бази для %.',22)
+    y=340
+    for title,items in groups:
+        financial=title=='ФІНАНСОВІ ПОКАЗНИКИ'
+        rect(12,y,W-12,y+82,navy); text(30,y+9,title,25,True,'white')
+        headers=['Напрямок']; keys=[]
+        for label in (['Сума, $'] if financial else ['Шт.','Сума, грн']):
+            for idx,lab in [(0,period(old_start,old_end)),(1,period(start,end))]+([] if compact else [(3,'Δ')])+[(2,'Δ %')]:
+                if not old_start and idx!=1: continue
+                headers.append(label+' · '+lab if idx in (0,1) else label+' '+lab); keys.append((label,idx))
+        xs=[350+(W-370)*(i+.5)/len(keys) for i in range(len(keys))]
+        text(30,y+49,headers[0],22,True,'white')
+        for x,h in zip(xs,headers[1:]): text(x,y+49,h,18,True,'white','ma')
+        y+=86
+        for i,(name,unit,q,m) in enumerate(items):
+            rect(12,y,W-12,y+50,'white' if i%2 else '#f1f8fd'); text(30,y+12,name,23,True)
+            for x,(label,idx) in zip(xs,keys):
+                p=q if label in ('Шт.','Сума, $') else m
+                if idx==2: pill(x,y+13,p[2])
+                else: text(x,y+12,val(delta(p) if idx==3 else p[idx]),23,idx==1,navy,'ma')
+            y+=53
+        y+=4
+    for x,title,items in [(12,'ТОП-3 • ЗРОСТАННЯ',sorted([r for r in ranked if r[2][2]>0],key=lambda r:-r[2][2])[:3]),(W//2+5,'АНТИТОП-3 • ПАДІННЯ',sorted([r for r in ranked if r[2][2]<0],key=lambda r:r[2][2])[:3])]:
+        rect(x,y,x+W//2-20,y+175,'white'); text(x+18,y+12,title,25,True)
+        for j,r in enumerate(items): text(x+18,y+50+j*37,f'{r[0]}  {r[2][2]:+.1f}%',23,True,color(r[2][2]))
+    y+=185
+    text(30,y,'MOYO • CENTRAL REGION • АНАЛІТИКА',21,True)
+    im=im.crop((0,0,W,y+40)); buf=io.BytesIO(); im.save(buf,format='PNG'); buf.seek(0); buf.name='moyo_focus.png'; return buf
 
 
 async def focusreport_cmd(update, context):
@@ -2845,6 +2888,11 @@ async def focusreport_callback(update, context):
                 if 0<=pg and pg*15<len(choices): nav.append(InlineKeyboardButton(label,callback_data=f'fr:{action}:{mode}:{pg}'+(f':{target}' if target else '')))
             if nav: buttons.append(nav)
             buttons.append([InlineKeyboardButton('Назад',callback_data='fr:home')]); await q.message.reply_text('Обери базовий місяць:' if action=='old' else 'Обери період:',reply_markup=InlineKeyboardMarkup(buttons)); return
+        if action=='run':
+            buttons=[[InlineKeyboardButton(label,callback_data='fr:render:'+':'.join(p[2:])+':'+kind)] for label,kind in [('Компактний','c'),('Розширений','e')]]
+            await q.message.reply_text('Обери формат • увесь регіон:',reply_markup=InlineKeyboardMarkup(buttons)); return
+        if action!='render': raise ValueError('Відкрий /focusreport знову.')
+        compact=p[-1]=='c'
         start=datetime.fromisoformat(p[3]).date(); old_start=old_end=None
         if mode=='day':
             end=start; prev=start.replace(day=1)-timedelta(days=1); old_start=old_end=focus_comparison_date(start,prev.year,prev.month)
@@ -2854,7 +2902,7 @@ async def focusreport_callback(update, context):
             end=min(start.replace(day=calendar.monthrange(start.year,start.month)[1]),latest)
             if mode=='mom':
                 old_start=datetime.fromisoformat(p[4]).date(); n=min(end.day,calendar.monthrange(old_start.year,old_start.month)[1],(latest-old_start).days+1); end=start.replace(day=n); old_end=old_start.replace(day=n)
-        pic=await asyncio.to_thread(focus_dashboard,data,start,end,old_start,old_end)
+        pic=await asyncio.to_thread(focus_dashboard,data,start,end,old_start,old_end,compact)
         await q.message.reply_photo(pic,caption='🧪 MOYO • Фокуси')
     except Exception as exc:
         log.exception('Focus report failed'); await q.message.reply_text('❌ '+str(exc))
