@@ -1316,9 +1316,19 @@ def parse_focus_sheets(sheets):
     found = set()
     for title, rows in sheets.items():
         key = title.strip()
-        if key not in FOCUS_CONFIG:
-            continue
-        category, unit, headers = FOCUS_CONFIG[key]
+        if key in FOCUS_CONFIG:
+            category, unit, headers = FOCUS_CONFIG[key]
+        else:
+            category, unit, headers = key, "шт.", set()
+            for row in rows[:5]:
+                for c, value in enumerate(row):
+                    if norm(value) == "день" and c+2 < len(row) and focus_month(row[c+2]):
+                        header = str(row[c+1]).strip()
+                        if re.match(r"^(штуки|шт\.?)", header, re.I):
+                            headers.add(focus_header(header))
+            if not headers:
+                log.warning("Unknown focus layout: %s", title)
+                continue
         found.add(key)
         for r, row in enumerate(rows[:5]):
             for c, value in enumerate(row):
@@ -1405,8 +1415,6 @@ def _sync_focus_google():
         sheets = {}
         for item in response.json().get("sheets", []):
             title = item["properties"]["title"]
-            if title.strip() not in FOCUS_CONFIG:
-                continue
             if any(t.strip() == title.strip() for t in sheets):
                 raise ValueError(f"Фокуси: дубль вкладки {title}.")
             sheets[title] = []
@@ -1461,9 +1469,34 @@ def focus_comparison_date(day, year, month):
     return day.replace(year=year, month=month)
 
 
+
+def focus_key(name):
+    import hashlib
+    return hashlib.sha256(name.encode()).hexdigest()[:16]
+
+
+def focus_index(choice):
+    if choice == "all":
+        return None
+    for i, (name, _, _) in enumerate(active_focus_categories()):
+        if focus_key(name) == choice:
+            return i
+    raise ValueError("Меню застаріло. Відкрий /focus знову.")
+
+
+def active_focus_categories():
+    data = focus_data()
+    if not data:
+        return list(FOCUS_CONFIG.values())
+    names = {}
+    for (name, day), (unit, value) in data.items():
+        if not name.endswith(" · сума"):
+            names.setdefault(name, unit)
+    return [(name, unit, set()) for name, unit in names.items()]
+
 def focus_categories(selected=None):
     """Return one selected focus or all directions, preserving sheet order."""
-    values = list(FOCUS_CONFIG.values())
+    values = active_focus_categories()
     if selected is None:
         return values
     if not 0 <= selected < len(values):
@@ -1602,8 +1635,8 @@ async def focus_cmd(update, context):
     if not is_owner(update):
         return
     buttons = [[InlineKeyboardButton("📋 Усі напрямки", callback_data="focus:menu:all")]]
-    for i, (category, _, _) in enumerate(FOCUS_CONFIG.values()):
-        buttons.append([InlineKeyboardButton(f"🎯 {category}", callback_data=f"focus:menu:{i}")])
+    for i, (category, _, _) in enumerate(active_focus_categories()):
+        buttons.append([InlineKeyboardButton(f"🎯 {category}", callback_data=f"focus:menu:{focus_key(category)}")])
     await update.message.reply_text("🎯 Фокуси + категорії — регіон\nОбери напрямок:",
                                     reply_markup=InlineKeyboardMarkup(buttons))
 
@@ -1623,7 +1656,7 @@ async def focus_selected(update, context):
     dates = sorted({day for _, day in data}, reverse=True)
     if mode == "menu":
         choice = parts[2]
-        selected = None if choice == "all" else int(choice)
+        selected = focus_index(choice)
         name = "Усі напрямки" if selected is None else focus_categories(selected)[0][0]
         await query.message.reply_text(f"🎯 {name}\nОбери період:", reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("📅 Конкретна дата · порівняння", callback_data=f"focus:dates:{choice}:0")],
@@ -1638,7 +1671,7 @@ async def focus_selected(update, context):
         await query.message.reply_text("Меню застаріло. Відкрий /focus знову.")
         return
     choice, value = parts[2], parts[3]
-    selected = None if choice == "all" else int(choice)
+    selected = focus_index(choice)
     focus_categories(selected)
     if mode in ("dates", "weeks"):
         if mode == "weeks":
@@ -2733,6 +2766,100 @@ async def yoy_cmd(update, context):
 
 
 # Private-only interactive preview. Does not touch scheduled-send state.
+def focus_dashboard(data, start, end, old_start=None, old_end=None):
+    from PIL import Image, ImageDraw, ImageFont
+    from matplotlib import font_manager
+    rows = []
+    names = dict((name, unit) for (name, _), (unit, _) in data.items() if not name.endswith(' · сума'))
+    for name, unit in names.items():
+        for metric, u, _ in focus_metrics(name, unit, data, start, end):
+            new = focus_total(data, metric, start, end)
+            old = focus_total(data, metric, old_start, old_end) if old_start else None
+            change = (new-old)/old*100 if new is not None and old is not None and old>0 else None
+            rows.append((metric, u, old, new, change))
+    W=1500; H=270+len(rows)*48+230
+    im=Image.new('RGB',(W,H),'#e7f2ff'); d=ImageDraw.Draw(im)
+    fonts={}
+    def text(x,y,v,n=25,b=False,c='#08294f',a='la'):
+        k=(n,b)
+        if k not in fonts: fonts[k]=ImageFont.truetype(font_manager.findfont(font_manager.FontProperties(family='DejaVu Sans',weight='bold' if b else 'normal')),n)
+        d.text((x,y),str(v),font=fonts[k],fill=c,anchor=a)
+    def rect(x,y,x2,y2,c): d.rounded_rectangle((x,y,x2,y2),radius=12,fill=c)
+    def val(v): return '—' if v is None else f'{v:,.0f}'.replace(',',' ')
+    def color(v): return '#008344' if v is not None and v>0 else '#bd1830' if v is not None and v<0 else '#526479'
+    rect(12,12,W-12,112,'#08294f'); text(30,25,'MOYO | ЗВЕДЕНИЙ ЗВІТ — ФОКУСИ',38,True,'white')
+    text(30,77,f'РЕГІОН — ЦЕНТР  •  {start:%d.%m.%Y} – {end:%d.%m.%Y}',23,False,'white')
+    text(30,130,f'База: {old_start:%d.%m.%Y} – {old_end:%d.%m.%Y}' if old_start else 'Факт за обраний період',25,True)
+    text(30,170,f'Напрямків: {len(names)}  •  — немає повних даних або бази для %',22)
+    rect(12,210,W-12,260,'#08294f')
+    for x,t in [(30,'Напрямок'),(660,'Од.'),(900,'База'),(1130,'Факт'),(1320,'Δ'),(1470,'Δ %')]: text(x,223,t,23,True,'white','ra' if x>=900 else 'la')
+    for i,(name,u,old,new,ch) in enumerate(rows):
+        y=270+i*48; rect(12,y,W-12,y+46,'white' if i%2 else '#f1f8fd')
+        text(30,y+9,name[:38],23,True); text(660,y+9,u,23)
+        text(900,y+9,val(old),23,a='ra'); text(1130,y+9,val(new),23,True,a='ra')
+        text(1320,y+9,val(new-old) if new is not None and old is not None else '—',23,a='ra')
+        text(1470,y+9,f'{ch:+.1f}%' if ch is not None else '—',23,True,color(ch),'ra')
+    y=280+len(rows)*48
+    ranked=[r for r in rows if not r[0].endswith(' · сума') and r[4] is not None]
+    for x,title,items in [(12,'ТОП-3 • ЗРОСТАННЯ',sorted([r for r in ranked if r[4]>0],key=lambda r:-r[4])[:3]),(755,'АНТИТОП-3 • ПАДІННЯ',sorted([r for r in ranked if r[4]<0],key=lambda r:r[4])[:3])]:
+        rect(x,y,x+730,y+185,'white'); text(x+18,y+12,title,25,True)
+        for j,r in enumerate(items): text(x+18,y+55+j*37,f'{r[0][:25]}  {r[4]:+.1f}%',23,True,color(r[4]))
+    buf=io.BytesIO(); im.save(buf,format='PNG'); buf.seek(0); buf.name='moyo_focus.png'; return buf
+
+
+async def focusreport_cmd(update, context):
+    if not is_owner(update) or update.effective_chat.type != 'private': return
+    await focusreport_home(update.effective_message)
+
+
+async def focusreport_home(message):
+    await message.reply_text('🎯 Зведений звіт — обери період:',reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(label,callback_data='fr:list:'+mode+':0')] for label,mode in [('Конкретна дата','day'),('Тиждень','week'),('Місяць','month'),('Місяць до місяця','mom')]]+[[InlineKeyboardButton('Оновити дані',callback_data='fr:sync')]]))
+
+
+async def focusreport_callback(update, context):
+    q=update.callback_query
+    if not is_owner(update) or update.effective_chat.type!='private':
+        await q.answer('Лише особистий чат власника',show_alert=True); return
+    await q.answer()
+    try:
+        p=q.data.split(':'); action=p[1]
+        if action=='home': await focusreport_home(q.message); return
+        if action=='sync':
+            await q.message.reply_text(await asyncio.to_thread(sync_focus_google)); await focusreport_home(q.message); return
+        data=focus_data()
+        if not data: raise ValueError('Спочатку онови дані.')
+        dates=sorted({datetime.fromisoformat(day).date() for _,day in data},reverse=True)
+        latest=dates[0]; months=sorted({d.replace(day=1) for d in dates},reverse=True)
+        mode=p[2]
+        if action in ('list','old'):
+            choices=dates if mode=='day' else sorted({d-timedelta(days=d.weekday()) for d in dates},reverse=True) if mode=='week' else months
+            page=int(p[3]); target=p[4] if action=='old' else None
+            buttons=[]
+            for d in choices[page*15:(page+1)*15]:
+                if target==d.isoformat(): continue
+                label=week_title(d) if mode=='week' else d.strftime('%d.%m.%Y' if mode=='day' else '%m.%Y')
+                cb=f'fr:run:{mode}:{d}' if mode!='mom' else f'fr:old:mom:0:{d}' if action=='list' else f'fr:run:mom:{target}:{d}'
+                buttons.append([InlineKeyboardButton(label,callback_data=cb)])
+            nav=[]
+            for pg,label in [(page-1,'Новіші'),(page+1,'Старіші')]:
+                if 0<=pg and pg*15<len(choices): nav.append(InlineKeyboardButton(label,callback_data=f'fr:{action}:{mode}:{pg}'+(f':{target}' if target else '')))
+            if nav: buttons.append(nav)
+            buttons.append([InlineKeyboardButton('Назад',callback_data='fr:home')]); await q.message.reply_text('Обери базовий місяць:' if action=='old' else 'Обери період:',reply_markup=InlineKeyboardMarkup(buttons)); return
+        start=datetime.fromisoformat(p[3]).date(); old_start=old_end=None
+        if mode=='day':
+            end=start; prev=start.replace(day=1)-timedelta(days=1); old_start=old_end=focus_comparison_date(start,prev.year,prev.month)
+        elif mode=='week':
+            end=min(start+timedelta(days=6),latest); old_start=start-timedelta(days=7); old_end=end-timedelta(days=7)
+        else:
+            end=min(start.replace(day=calendar.monthrange(start.year,start.month)[1]),latest)
+            if mode=='mom':
+                old_start=datetime.fromisoformat(p[4]).date(); n=min(end.day,calendar.monthrange(old_start.year,old_start.month)[1],(latest-old_start).days+1); end=start.replace(day=n); old_end=old_start.replace(day=n)
+        pic=await asyncio.to_thread(focus_dashboard,data,start,end,old_start,old_end)
+        await q.message.reply_photo(pic,caption='🧪 MOYO • Фокуси')
+    except Exception as exc:
+        log.exception('Focus report failed'); await q.message.reply_text('❌ '+str(exc))
+
+
 async def private_test_menu(update, context):
     if not is_owner(update):
         return
@@ -2740,6 +2867,7 @@ async def private_test_menu(update, context):
         await update.effective_message.reply_text("🔒 Команда /test доступна лише в особистому чаті з ботом.")
         return
     keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🎯 Зведений звіт по фокусах", callback_data="fr:home")],
         [InlineKeyboardButton("📊 За минулий день", callback_data="private_test:day")],
         [InlineKeyboardButton("📈 Місячний тренд", callback_data="private_test:month")],
         [InlineKeyboardButton("📊 Оборот рік до року", callback_data="private_test:yoy")],
@@ -4242,6 +4370,8 @@ def main():
     app.add_handler(CommandHandler("direct_wow", wow_menu))
     app.add_handler(CallbackQueryHandler(wow_choice, pattern=r"^(wm:(services|accessories|direct|sales|pickup|conversion|ktc|average)|ws:(all|back|[0-9]+))$"))
     app.add_handler(CommandHandler("yoy", yoy_cmd))
+    app.add_handler(CommandHandler("focusreport", focusreport_cmd))
+    app.add_handler(CallbackQueryHandler(focusreport_callback, pattern=r"^fr:"))
     app.add_handler(CommandHandler("test", private_test_menu))
     app.add_handler(CallbackQueryHandler(private_test_selected, pattern=r"^private_test:(day|month|week|interim|yoy)$"))
     app.add_handler(CommandHandler("group_here", group_here))
