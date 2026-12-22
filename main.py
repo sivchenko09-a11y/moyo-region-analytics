@@ -1279,6 +1279,9 @@ FOCUS_CONFIG = {
     "Монітори": ("Монітори", "шт.", {"монітори", "монітор"}),
     "Скріни": ("Скріни", "шт.", {"скрін"}),
     "Вуха1": ("Вуха", "шт.", {"вуха"}),
+    "Вуха 2е": ("Вуха 2е", "шт.", {"вуха 2е"}),
+    "Реф Епл": ("Реф Епл", "шт.", {"реф"}),
+    "Реф Самсунг": ("Реф Самсунг", "шт.", {"реф"}),
     "Павери": ("Павери", "шт.", {"павери"}),
     "Носії1": ("Носії", "шт.", {"носії"}),
     "Android": ("Android", "шт.", {"андроїд"}),
@@ -1338,7 +1341,7 @@ def parse_focus_sheets(sheets, warnings=None):
                 for c, value in enumerate(row):
                     if norm(value) == "день" and c+2 < len(row) and focus_month(row[c+2]):
                         header = str(row[c+1]).strip()
-                        if re.match(r"^(штуки|шт\.?)", header, re.I):
+                        if re.match(r"^(штуки|шт\.?)", header, re.I) or norm(header) == norm(key):
                             headers.add(focus_header(header))
             if not headers:
                 log.warning("Unknown focus layout: %s", title)
@@ -2832,7 +2835,13 @@ def focus_dashboard(data, start, end, old_start=None, old_end=None, compact=True
                 headers.append(label+' · '+lab if idx in (0,1) else label+' '+lab); keys.append((label,idx))
         xs=[350+(W-370)*(i+.5)/len(keys) for i in range(len(keys))]
         text(30,y+49,headers[0],22,True,'white')
-        for x,h in zip(xs,headers[1:]): text(x,y+49,h,18,True,'white','ma')
+        for x,h in zip(xs,headers[1:]):
+            if " · " in h:
+                label, dates = h.split(" · ", 1)
+                text(x,y+34,label,17,True,"white","ma")
+                text(x,y+57,dates,15,True,"white","ma")
+            else:
+                text(x,y+49,h,17,True,"white","ma")
         y+=86
         for i,(name,unit,q,m) in enumerate(items):
             rect(12,y,W-12,y+50,'white' if i%2 else '#f1f8fd'); text(30,y+12,name,23,True)
