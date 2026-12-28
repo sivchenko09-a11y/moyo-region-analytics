@@ -2791,16 +2791,86 @@ def focus_day_dashboard(day, labels, data, now):
     t(25,y+5,'— немає даних магазину • 0 — немає продажів • кількість з урахуванням повернень',23)
     buf=io.BytesIO(); im.save(buf,format='PNG'); buf.seek(0); buf.name='focus_day.png'; return buf
 
+def focus_day_menu():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton('📊 Сьогодні', callback_data='fd:today'), InlineKeyboardButton('📊 Вчора', callback_data='fd:yesterday')],
+        [InlineKeyboardButton('📅 Обрати дату', callback_data='fd:dates:0')],
+        [InlineKeyboardButton('⬅️ Назад', callback_data='nav:section:products')]])
+
+
+def focus_day_available_dates():
+    from google.oauth2.service_account import Credentials
+    from google.auth.transport.requests import AuthorizedSession
+    credentials=Credentials.from_service_account_info(json.loads(os.environ['GOOGLE_SERVICE_ACCOUNT_JSON']),scopes=['https://www.googleapis.com/auth/spreadsheets.readonly'])
+    with AuthorizedSession(credentials) as session:
+        response=google_get(session,f'https://sheets.googleapis.com/v4/spreadsheets/{FOCUS_DAY_SHEET_ID}',params={'fields':'sheets(properties(title))'},timeout=45)
+        response.raise_for_status()
+        dates=set()
+        for sheet in response.json().get('sheets',[]):
+            title=sheet['properties']['title']
+            try:
+                day=datetime.strptime(title,'%d.%m.%Y').date()
+                if day.strftime('%d.%m.%Y')==title and day<=datetime.now(REPORT_TZ).date(): dates.add(day)
+            except ValueError: pass
+        return sorted(dates,reverse=True)
+
+
+async def focus_day_show(update,context,day):
+    now=datetime.now(REPORT_TZ)
+    if day>now.date(): raise ValueError('Дата не може бути в майбутньому')
+    labels,data,_=await asyncio.to_thread(fetch_focus_day,day)
+    photo=await asyncio.to_thread(focus_day_dashboard,day,labels,data,now)
+    buttons=[]
+    if GROUP_CHAT_ID and str(update.effective_chat.id)!=str(GROUP_CHAT_ID):
+        buttons.append([InlineKeyboardButton('📤 Надіслати в групу',callback_data='fd:send')])
+    buttons.append([InlineKeyboardButton('⬅️ Обрати іншу дату',callback_data='fd:menu')])
+    await context.bot.send_photo(chat_id=update.effective_chat.id,photo=photo,caption=f'🎯 Фокуси | {day:%d.%m.%Y} • {now:%H:%M}',reply_markup=InlineKeyboardMarkup(buttons))
+
+
 async def focus_day_cmd(update,context):
     if not is_owner(update): return
     try:
-        now=datetime.now(REPORT_TZ); day=now.date()
-        if context.args: day=datetime.strptime(context.args[0],'%d.%m.%Y').date()
-        labels,data,_=await asyncio.to_thread(fetch_focus_day,day)
-        photo=await asyncio.to_thread(focus_day_dashboard,day,labels,data,now)
-        await context.bot.send_photo(chat_id=update.effective_chat.id,photo=photo,caption=f'🎯 Фокуси | {day:%d.%m.%Y} • {now:%H:%M}')
-    except Exception as exc:
-        log.exception('Focus day manual report failed'); await update.effective_message.reply_text(f'Не вдалося сформувати фокуси: {exc}')
+        if not context.args:
+            await update.effective_message.reply_text('🎯 Фокуси день — оберіть дату:',reply_markup=focus_day_menu()); return
+        day=datetime.strptime(context.args[0],'%d.%m.%Y').date()
+        await focus_day_show(update,context,day)
+    except Exception:
+        log.exception('Focus day manual report failed'); await update.effective_message.reply_text('Не вдалося сформувати фокуси. Перевірте дату, наявність вкладки та доступ до таблиці.')
+
+
+async def focus_day_callback(update,context):
+    q=update.callback_query
+    if not is_owner(update):
+        await q.answer('Доступ лише власнику.',show_alert=True); return
+    await q.answer()
+    action=q.data.split(':')
+    try:
+        if action[1]=='menu':
+            await q.message.reply_text('🎯 Фокуси день — оберіть дату:',reply_markup=focus_day_menu()); return
+        if action[1]=='send':
+            if not GROUP_CHAT_ID: raise ValueError('Групу не налаштовано')
+            if not q.message.photo: raise ValueError('Немає зображення звіту')
+            await context.bot.send_photo(chat_id=int(GROUP_CHAT_ID),photo=q.message.photo[-1].file_id,caption=q.message.caption)
+            await q.edit_message_reply_markup(reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('⬅️ Обрати іншу дату',callback_data='fd:menu')]]))
+            await q.message.reply_text('✅ Звіт надіслано в групу.'); return
+        if action[1]=='dates':
+            dates=await asyncio.to_thread(focus_day_available_dates); page=max(0,int(action[2])); page=min(page,max(0,(len(dates)-1)//10))
+            rows=[[InlineKeyboardButton(d.strftime('%d.%m.%Y'),callback_data='fd:pick:'+d.isoformat())] for d in dates[page*10:page*10+10]]
+            nav=[]
+            if page: nav.append(InlineKeyboardButton('◀️ Новіші',callback_data=f'fd:dates:{page-1}'))
+            if (page+1)*10<len(dates): nav.append(InlineKeyboardButton('Старіші ▶️',callback_data=f'fd:dates:{page+1}'))
+            if nav: rows.append(nav)
+            rows.append([InlineKeyboardButton('⬅️ Назад',callback_data='fd:menu')])
+            await q.message.reply_text('📅 Оберіть дату:' if dates else 'Немає доступних вкладок з датами.',reply_markup=InlineKeyboardMarkup(rows)); return
+        today=datetime.now(REPORT_TZ).date()
+        if action[1]=='today': day=today
+        elif action[1]=='yesterday': day=today-timedelta(days=1)
+        elif action[1]=='pick': day=datetime.strptime(action[2],'%Y-%m-%d').date()
+        else: return
+        await focus_day_show(update,context,day)
+    except Exception:
+        log.exception('Focus day callback failed'); await q.message.reply_text('Не вдалося виконати дію. Перевірте наявність вкладки за дату, доступ до таблиці або налаштування групи.')
+
 
 async def focus_day_loop(app):
     pending=None
@@ -4246,6 +4316,7 @@ async def navigation_callback(update, context):
 async def setup_commands(app):
     await app.bot.set_my_commands([
         BotCommand("menu", "📋 Головне меню"),
+        BotCommand("focus_day", "🎯 Фокуси за обрану дату"),
         BotCommand("sync", "🔄 Оновити дані"),
         BotCommand("cancel", "Скасувати введення дати"),
     ])
@@ -4570,6 +4641,7 @@ def main():
     app.add_handler(CommandHandler("group_test", group_test))
     app.add_handler(CommandHandler("interim_test", interim_test))
     app.add_handler(CommandHandler("focus_day", focus_day_cmd))
+    app.add_handler(CallbackQueryHandler(focus_day_callback, pattern=r"^fd:"))
     app.add_handler(CommandHandler("group_week_test", group_week_test))
     app.add_handler(CommandHandler("group_month_test", group_month_test))
     app.add_handler(CommandHandler("start", navigation_menu))
