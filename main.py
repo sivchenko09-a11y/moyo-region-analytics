@@ -2763,7 +2763,7 @@ def focus_day_dashboard(day, labels, data, now):
     from PIL import Image, ImageDraw, ImageFont
     from matplotlib import font_manager
     import textwrap
-    W=1700; n=len(labels); cols=min(n,6); pages=(n+cols-1)//cols
+    n=len(labels); cols=max(1,n); pages=1; W=max(1700,360+224*n)
     H=170+pages*(160+110+55*(len(STORE_ORDER)+1))+65
     im=Image.new('RGB',(W,H),'#e7f2ff'); d=ImageDraw.Draw(im)
     regular=font_manager.findfont(font_manager.FontProperties(family='DejaVu Sans')); bold=font_manager.findfont(font_manager.FontProperties(family='DejaVu Sans',weight='bold'))
