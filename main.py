@@ -2709,6 +2709,126 @@ async def interim_loop(app):
             log.exception('Interim report poll failed; will retry')
 
 
+# ---- Independent daily focus report ----
+FOCUS_DAY_SHEET_ID = os.getenv('FOCUS_DAY_SHEET_ID', '').strip()
+
+def parse_focus_day(settings, rows):
+    groups, rules = {}, {}
+    for row in settings[1:]:
+        if not any(row): continue
+        if len(row)<4: raise ValueError('Неповний рядок налаштувань фокусів')
+        if norm(row[3]) not in ('так','ні'): raise ValueError('Активний: Так або Ні')
+        if norm(row[3]) == 'ні': continue
+        order, label, term = int(row[0]), str(row[1]).strip(), norm(row[2])
+        if not label or not term: raise ValueError('Порожній фокус або номенклатура')
+        if label in groups and groups[label]!=order: raise ValueError('Різні номери однієї групи')
+        groups[label]=order
+        if term in rules and rules[term]!=label: raise ValueError('Номенклатура у двох групах')
+        rules[term]=label
+    labels=sorted(groups,key=lambda x:(groups[x],x))
+    if not labels: raise ValueError('Немає активних фокусів')
+    header=next((i for i,r in enumerate(rows) if len(r)>2 and norm(r[1])=='склад' and norm(r[2])=='количество'),None)
+    if header is None: raise ValueError('Не знайдено заголовок Склад / Количество')
+    data={}; store=None
+    for row in rows[header+1:]:
+        if len(row)<2 or not row[1]: continue
+        name=str(row[1]).strip(); key=norm(name)
+        if key in ('итог','итого','всього','разом'): break
+        if name in STORE_ORDER:
+            if name in data: raise ValueError('Повтор магазину: '+name)
+            store=name; data[store]=dict.fromkeys(labels,0); continue
+        if store is None or len(row)<3 or row[2]=='': continue
+        matches={label for term,label in rules.items() if key==term or (re.fullmatch(r'[a-z0-9-]+',term) and re.search(r'(?<![a-z0-9-])'+re.escape(term)+r'(?![a-z0-9-])',key))}
+        if len(matches)>1: raise ValueError('Неоднозначний фокус: '+name)
+        for label in matches: data[store][label]+=_interim_number(row[2])
+    if not data: raise ValueError('Немає даних магазинів')
+    import hashlib
+    signature=hashlib.sha256(json.dumps([labels,data],sort_keys=True,ensure_ascii=False).encode()).hexdigest()
+    return labels,data,signature
+
+def fetch_focus_day(day):
+    from google.oauth2.service_account import Credentials
+    from google.auth.transport.requests import AuthorizedSession
+    from urllib.parse import quote
+    if not FOCUS_DAY_SHEET_ID: raise ValueError('Немає FOCUS_DAY_SHEET_ID')
+    credentials=Credentials.from_service_account_info(json.loads(os.environ['GOOGLE_SERVICE_ACCOUNT_JSON']),scopes=['https://www.googleapis.com/auth/spreadsheets.readonly'])
+    with AuthorizedSession(credentials) as session:
+        base=f'https://sheets.googleapis.com/v4/spreadsheets/{FOCUS_DAY_SHEET_ID}'
+        def read(title):
+            response=google_get(session,base+'/values/'+quote("'"+title+"'",safe=''),params={'valueRenderOption':'UNFORMATTED_VALUE'},timeout=45)
+            response.raise_for_status(); return response.json().get('values',[])
+        return parse_focus_day(read('Налаштування'),read(day.strftime('%d.%m.%Y')))
+
+def focus_day_dashboard(day, labels, data, now):
+    from PIL import Image, ImageDraw, ImageFont
+    from matplotlib import font_manager
+    import textwrap
+    W=1700; n=len(labels); cols=min(n,6); pages=(n+cols-1)//cols
+    H=170+pages*(160+110+55*(len(STORE_ORDER)+1))+65
+    im=Image.new('RGB',(W,H),'#e7f2ff'); d=ImageDraw.Draw(im)
+    regular=font_manager.findfont(font_manager.FontProperties(family='DejaVu Sans')); bold=font_manager.findfont(font_manager.FontProperties(family='DejaVu Sans',weight='bold'))
+    def t(x,y,s,size=25,b=False,c='#10355e',anchor=None):
+        d.text((x,y),str(s),font=ImageFont.truetype(bold if b else regular,size),fill=c,anchor=anchor)
+    def box(x,y,w,h,c): d.rounded_rectangle((x,y,x+w,y+h),radius=15,fill=c)
+    def val(v): return f'{v:g}'
+    def color(v): return '#079e5c' if v>0 else '#d62735'
+    box(14,14,W-28,130,'#10355e'); t(40,30,'MOYO | ПРОМІЖКОВИЙ ЗВІТ — ФОКУСИ',40,True,'white'); t(42,91,f'ЦЕНТР • {day:%d.%m.%Y} • Перевірено {now:%H:%M} • Магазини {len(data)}/{len(STORE_ORDER)}',25,False,'#dcecff')
+    y=160
+    for start in range(0,n,cols):
+        chunk=labels[start:start+cols]; cw=(W-40)//len(chunk); tw=(W-360)//len(chunk)
+        for i,label in enumerate(chunk):
+            x=20+i*cw; box(x,y,cw-10,140,'white'); t(x+12,y+12,'\n'.join(textwrap.wrap(label,max(8,(cw-25)//15))),23,True); total=sum(v[label] for v in data.values()); t(x+cw//2,y+105,val(total)+' шт.',38,True,color(total),'mm')
+        y+=155; box(14,y,W-28,100,'#10355e'); t(30,y+35,'Магазин',26,True,'white')
+        for i,label in enumerate(chunk): t(350+i*tw+tw//2,y+12,'\n'.join(textwrap.wrap(label,max(8,(tw-12)//13))),21,True,'white','ma')
+        y+=105
+        for j,store in enumerate(STORE_ORDER+['Регіон']):
+            box(14,y,W-28,52,'#dcecff' if j%2==0 else 'white'); t(30,y+12,store.replace('Київ-',''),25,True)
+            for i,label in enumerate(chunk):
+                v=sum(a[label] for a in data.values()) if store=='Регіон' else data.get(store,{}).get(label)
+                t(350+i*tw+tw//2,y+26,'—' if v is None else val(v),28,True,'#52677f' if v is None else color(v),'mm')
+            y+=55
+        y+=10
+    t(25,y+5,'— немає даних магазину • 0 — немає продажів • кількість з урахуванням повернень',23)
+    buf=io.BytesIO(); im.save(buf,format='PNG'); buf.seek(0); buf.name='focus_day.png'; return buf
+
+async def focus_day_cmd(update,context):
+    if not is_owner(update): return
+    try:
+        now=datetime.now(REPORT_TZ); day=now.date()
+        if context.args: day=datetime.strptime(context.args[0],'%d.%m.%Y').date()
+        labels,data,_=await asyncio.to_thread(fetch_focus_day,day)
+        photo=await asyncio.to_thread(focus_day_dashboard,day,labels,data,now)
+        await context.bot.send_photo(chat_id=update.effective_chat.id,photo=photo,caption=f'🎯 Фокуси | {day:%d.%m.%Y} • {now:%H:%M}')
+    except Exception as exc:
+        log.exception('Focus day manual report failed'); await update.effective_message.reply_text(f'Не вдалося сформувати фокуси: {exc}')
+
+async def focus_day_loop(app):
+    pending=None
+    while True:
+        await asyncio.sleep(60)
+        if not GROUP_CHAT_ID or not FOCUS_DAY_SHEET_ID: continue
+        try:
+            now=datetime.now(REPORT_TZ); day=now.date(); key=(str(GROUP_CHAT_ID),day.isoformat())
+            labels,data,sig=await asyncio.to_thread(fetch_focus_day,day)
+            conn=db()
+            try:
+                with conn:
+                    conn.execute('CREATE TABLE IF NOT EXISTS focus_day_sent (chat TEXT, day TEXT, signature TEXT, PRIMARY KEY(chat,day))')
+                    saved=conn.execute('SELECT signature FROM focus_day_sent WHERE chat=? AND day=?',key).fetchone()
+            finally: conn.close()
+            if saved and saved[0]==sig: pending=None; continue
+            if pending!=(key,sig): pending=(key,sig); continue
+            photo=await asyncio.to_thread(focus_day_dashboard,day,labels,data,now)
+            await app.bot.send_photo(chat_id=int(GROUP_CHAT_ID),photo=photo,caption=f'🎯 МОЙО ЦЕНТР | ФОКУСИ ДЕНЬ\n🕒 Перевірено {now:%H:%M}')
+            conn=db()
+            try:
+                with conn: conn.execute('INSERT OR REPLACE INTO focus_day_sent VALUES (?,?,?)',(*key,sig))
+            finally: conn.close()
+            pending=None
+        except Exception:
+            pending=None; log.exception('Focus day poll failed; will retry')
+
+
 # Year-over-year turnover: cumulative sales and same-day differences from Power BI PY.
 def turnover_yoy_report(report_day=None):
     frames = daily_frames()
@@ -3048,6 +3168,7 @@ async def setup_group_schedule(app):
     schedule_background(app, extra_digest_loop(app,"week"), name="weekly-digest-kyiv")
     schedule_background(app, extra_digest_loop(app,"month"), name="monthly-trend-kyiv")
     schedule_background(app, interim_loop(app), name="interim-sales-watch-kyiv")
+    schedule_background(app, focus_day_loop(app), name="focus-day-watch-kyiv")
 
 
 # Category analytics extension: quarterly Power BI pivot import and navigation
@@ -4071,7 +4192,7 @@ MENU_SECTIONS = {
     "reports": ("📊 Продажі та звіти", [("day", "Звіт за день"), ("weeks", "Тиждень за номером"), ("report", "Останній звіт регіону"), ("store", "Магазин за місяць")]),
     "compare": ("📈 Порівняння", [("wow", "Тиждень до тижня — 8 показників"), ("week", "Повні календарні тижні"), ("mom", "Місяць до місяця"), ("yoy", "Оборот рік до року")]),
     "plans": ("🎯 Плани та тренди", [("mini", "Міні-звіт 95/100/110%"), ("store", "План, факт і тренд магазину"), ("forecast", "Прогноз вибраної категорії")]),
-    "products": ("📦 Фокуси та категорії", [("focus", "Фокуси + категорії"), ("categories", "Аналітика категорій")]),
+    "products": ("📦 Фокуси та категорії", [("focus_day", "Проміжковий звіт по фокусах"), ("focus", "Фокуси + категорії"), ("categories", "Аналітика категорій")]),
     "data": ("🔄 Управління даними", [("sync", "Оновити продажі, якісні, плани і фокуси"), ("catsync", "Оновити категорії"), ("status", "Статус даних"), ("dates", "Збережені дати")]),
     "tests": ("⚙️ Налаштування та тести", [("test", "Приватний перегляд звітів"), ("group_test", "Тест відправки у групу"), ("group_week_test", "Тест тижневого звіту"), ("group_month_test", "Тест місячного звіту"), ("interim_test", "Тест проміжкового звіту"), ("group_here", "ID групи"), ("help", "Допомога")]),
 }
@@ -4108,7 +4229,7 @@ async def navigation_callback(update, context):
     handlers = {"day": day_cmd, "weeks": weeks_cmd, "report": report_cmd, "store": store_cmd,
                 "wow": wow_menu, "week": week_cmd, "mom": mom_cmd, "yoy": yoy_cmd,
                 "mini": mini_trend_cmd, "forecast": forecast_cmd, "focus": focus_cmd,
-                "categories": categories_cmd, "sync": sync_cmd, "catsync": categories_sync_cmd,
+                "focus_day": focus_day_cmd, "categories": categories_cmd, "sync": sync_cmd, "catsync": categories_sync_cmd,
                 "status": status, "dates": dates_cmd, "test": private_test_menu,
                 "group_test": group_test, "group_week_test": group_week_test,
                 "group_month_test": group_month_test, "interim_test": interim_test,
@@ -4448,6 +4569,7 @@ def main():
     app.add_handler(CommandHandler("group_here", group_here))
     app.add_handler(CommandHandler("group_test", group_test))
     app.add_handler(CommandHandler("interim_test", interim_test))
+    app.add_handler(CommandHandler("focus_day", focus_day_cmd))
     app.add_handler(CommandHandler("group_week_test", group_week_test))
     app.add_handler(CommandHandler("group_month_test", group_month_test))
     app.add_handler(CommandHandler("start", navigation_menu))
