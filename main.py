@@ -2783,7 +2783,9 @@ def fetch_focus_week(start,end):
             day=start+timedelta(days=i); title=day.strftime('%d.%m.%Y')
             if title not in titles: missing.append(title); continue
             labels,data,_=parse_focus_day(settings,read(title)); count+=1
-            if len(data)<len(STORE_ORDER): incomplete.append(title)
+            if len(data)<len(STORE_ORDER):
+                absent=[store.replace("Київ-", "") for store in STORE_ORDER if store not in data]
+                incomplete.append(f"{day:%d.%m} — відсутні дані: {', '.join(absent)}")
             for store,values in data.items():
                 dest=total.setdefault(store,dict.fromkeys(labels,0))
                 for label,value in values.items(): dest[label]+=value
@@ -2797,16 +2799,19 @@ async def focus_week_show(update,context,previous=False):
         await update.effective_message.reply_text('Немає вкладок за обраний тиждень.'); return
     period=f'{start:%d.%m.%Y} – {end:%d.%m.%Y}'
     coverage=f'Днів {count}/{(end-start).days+1}'
-    if missing or incomplete: coverage+=' • НЕПОВНІ ДАНІ'
+    if missing: coverage+=' • НЕПОВНІ ДАНІ'
     photo=await asyncio.to_thread(focus_day_dashboard,start,labels,data,now,period,coverage)
     caption=f'🎯 Фокуси | {period} • {coverage}'
     if missing: caption+='\nВідсутні вкладки: '+', '.join(missing)
-    if incomplete: caption+='\nНеповний список магазинів: '+', '.join(incomplete)
+    if incomplete: caption+='\n'+'\n'.join(incomplete)
     buttons=[]
     if GROUP_CHAT_ID and str(update.effective_chat.id)!=str(GROUP_CHAT_ID):
         buttons.append([InlineKeyboardButton('📤 Надіслати в групу',callback_data='fd:send')])
     buttons.append([InlineKeyboardButton('⬅️ Обрати іншу дату',callback_data='fd:menu')])
-    await context.bot.send_photo(chat_id=update.effective_chat.id,photo=photo,caption=caption,reply_markup=InlineKeyboardMarkup(buttons))
+    await context.bot.send_photo(chat_id=update.effective_chat.id,photo=photo,caption=caption[:1024],reply_markup=InlineKeyboardMarkup(buttons))
+    if len(caption)>1024:
+        for note in incomplete:
+            await update.effective_message.reply_text(note)
 
 
 def focus_day_dashboard(day, labels, data, now, period=None, coverage=None):
