@@ -2759,7 +2759,57 @@ def fetch_focus_day(day):
             response.raise_for_status(); return response.json().get('values',[])
         return parse_focus_day(read('Налаштування'),read(day.strftime('%d.%m.%Y')))
 
-def focus_day_dashboard(day, labels, data, now):
+def focus_week_bounds(today, previous=False):
+    monday=today-timedelta(days=today.weekday())
+    return (monday-timedelta(days=7), monday-timedelta(days=1)) if previous else (monday,today)
+
+
+def fetch_focus_week(start,end):
+    from google.oauth2.service_account import Credentials
+    from google.auth.transport.requests import AuthorizedSession
+    from urllib.parse import quote
+    credentials=Credentials.from_service_account_info(json.loads(os.environ['GOOGLE_SERVICE_ACCOUNT_JSON']),scopes=['https://www.googleapis.com/auth/spreadsheets.readonly'])
+    with AuthorizedSession(credentials) as session:
+        base=f'https://sheets.googleapis.com/v4/spreadsheets/{FOCUS_DAY_SHEET_ID}'
+        response=google_get(session,base,params={'fields':'sheets(properties(title))'},timeout=45)
+        response.raise_for_status()
+        titles={x['properties']['title'] for x in response.json().get('sheets',[])}
+        def read(title):
+            response=google_get(session,base+'/values/'+quote("'"+title+"'",safe=''),params={'valueRenderOption':'UNFORMATTED_VALUE'},timeout=45)
+            response.raise_for_status(); return response.json().get('values',[])
+        settings=read('Налаштування')
+        total={}; missing=[]; incomplete=[]; count=0; labels=[]
+        for i in range((end-start).days+1):
+            day=start+timedelta(days=i); title=day.strftime('%d.%m.%Y')
+            if title not in titles: missing.append(title); continue
+            labels,data,_=parse_focus_day(settings,read(title)); count+=1
+            if len(data)<len(STORE_ORDER): incomplete.append(title)
+            for store,values in data.items():
+                dest=total.setdefault(store,dict.fromkeys(labels,0))
+                for label,value in values.items(): dest[label]+=value
+        return labels,total,count,missing,incomplete
+
+
+async def focus_week_show(update,context,previous=False):
+    now=datetime.now(REPORT_TZ); start,end=focus_week_bounds(now.date(),previous)
+    labels,data,count,missing,incomplete=await asyncio.to_thread(fetch_focus_week,start,end)
+    if not count:
+        await update.effective_message.reply_text('Немає вкладок за обраний тиждень.'); return
+    period=f'{start:%d.%m.%Y} – {end:%d.%m.%Y}'
+    coverage=f'Днів {count}/{(end-start).days+1}'
+    if missing or incomplete: coverage+=' • НЕПОВНІ ДАНІ'
+    photo=await asyncio.to_thread(focus_day_dashboard,start,labels,data,now,period,coverage)
+    caption=f'🎯 Фокуси | {period} • {coverage}'
+    if missing: caption+='\nВідсутні вкладки: '+', '.join(missing)
+    if incomplete: caption+='\nНеповний список магазинів: '+', '.join(incomplete)
+    buttons=[]
+    if GROUP_CHAT_ID and str(update.effective_chat.id)!=str(GROUP_CHAT_ID):
+        buttons.append([InlineKeyboardButton('📤 Надіслати в групу',callback_data='fd:send')])
+    buttons.append([InlineKeyboardButton('⬅️ Обрати іншу дату',callback_data='fd:menu')])
+    await context.bot.send_photo(chat_id=update.effective_chat.id,photo=photo,caption=caption,reply_markup=InlineKeyboardMarkup(buttons))
+
+
+def focus_day_dashboard(day, labels, data, now, period=None, coverage=None):
     from PIL import Image, ImageDraw, ImageFont
     from matplotlib import font_manager
     import textwrap
@@ -2772,7 +2822,7 @@ def focus_day_dashboard(day, labels, data, now):
     def box(x,y,w,h,c): d.rounded_rectangle((x,y,x+w,y+h),radius=15,fill=c)
     def val(v): return f'{v:g}'
     def color(v): return '#079e5c' if v>0 else '#d62735'
-    box(14,14,W-28,130,'#10355e'); t(40,30,'MOYO | ПРОМІЖКОВИЙ ЗВІТ — ФОКУСИ',40,True,'white'); t(42,91,f'ЦЕНТР • {day:%d.%m.%Y} • Перевірено {now:%H:%M} • Магазини {len(data)}/{len(STORE_ORDER)}',25,False,'#dcecff')
+    box(14,14,W-28,130,'#10355e'); t(40,30,'MOYO | ТИЖНЕВИЙ ЗВІТ — ФОКУСИ' if period else 'MOYO | ПРОМІЖКОВИЙ ЗВІТ — ФОКУСИ',40,True,'white'); t(42,91,(f'ЦЕНТР • {period} • {coverage}' if period else f'ЦЕНТР • {day:%d.%m.%Y} • Перевірено {now:%H:%M} • Магазини {len(data)}/{len(STORE_ORDER)}'),25,False,'#dcecff')
     y=160
     for start in range(0,n,cols):
         chunk=labels[start:start+cols]; cw=(W-40)//len(chunk); tw=(W-360)//len(chunk)
@@ -2794,6 +2844,7 @@ def focus_day_dashboard(day, labels, data, now):
 def focus_day_menu():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton('📊 Сьогодні', callback_data='fd:today'), InlineKeyboardButton('📊 Вчора', callback_data='fd:yesterday')],
+        [InlineKeyboardButton('📅 Поточний тиждень', callback_data='fd:week'), InlineKeyboardButton('📅 Минулий тиждень', callback_data='fd:lastweek')],
         [InlineKeyboardButton('📅 Обрати дату', callback_data='fd:dates:0')],
         [InlineKeyboardButton('⬅️ Назад', callback_data='nav:section:products')]])
 
@@ -2853,6 +2904,8 @@ async def focus_day_callback(update,context):
             await context.bot.send_photo(chat_id=int(GROUP_CHAT_ID),photo=q.message.photo[-1].file_id,caption=q.message.caption)
             await q.edit_message_reply_markup(reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('⬅️ Обрати іншу дату',callback_data='fd:menu')]]))
             await q.message.reply_text('✅ Звіт надіслано в групу.'); return
+        if action[1] in ('week','lastweek'):
+            await focus_week_show(update,context,action[1]=='lastweek'); return
         if action[1]=='dates':
             dates=await asyncio.to_thread(focus_day_available_dates); page=max(0,int(action[2])); page=min(page,max(0,(len(dates)-1)//10))
             rows=[[InlineKeyboardButton(d.strftime('%d.%m.%Y'),callback_data='fd:pick:'+d.isoformat())] for d in dates[page*10:page*10+10]]
