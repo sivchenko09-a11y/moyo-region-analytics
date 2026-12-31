@@ -4319,7 +4319,7 @@ async def mom_choice(update,context):
 MENU_SECTIONS = {
     "reports": ("📊 Продажі та звіти", [("day", "Звіт за день"), ("weeks", "Тиждень за номером"), ("report", "Останній звіт регіону"), ("store", "Магазин за місяць")]),
     "compare": ("📈 Порівняння", [("wow", "Тиждень до тижня — 8 показників"), ("week", "Повні календарні тижні"), ("mom", "Місяць до місяця"), ("yoy", "Оборот рік до року")]),
-    "plans": ("🎯 Плани та тренди", [("mini", "Міні-звіт 95/100/110%"), ("store", "План, факт і тренд магазину"), ("forecast", "Прогноз вибраної категорії")]),
+    "plans": ("🎯 Плани та тренди", [("mini", "Міні-звіт 95/100/110%"), ("closemonth", "🎯 До закриття місяця"), ("store", "План, факт і тренд магазину"), ("forecast", "Прогноз вибраної категорії")]),
     "products": ("📦 Фокуси та категорії", [("focus_day", "Проміжковий звіт по фокусах"), ("focus", "Фокуси + категорії"), ("categories", "Аналітика категорій")]),
     "data": ("🔄 Управління даними", [("sync", "Оновити продажі, якісні, плани і фокуси"), ("catsync", "Оновити категорії"), ("status", "Статус даних"), ("dates", "Збережені дати")]),
     "tests": ("⚙️ Налаштування та тести", [("test", "Приватний перегляд звітів"), ("group_test", "Тест відправки у групу"), ("group_week_test", "Тест тижневого звіту"), ("group_month_test", "Тест місячного звіту"), ("interim_test", "Тест проміжкового звіту"), ("group_here", "ID групи"), ("help", "Допомога")]),
@@ -4356,7 +4356,7 @@ async def navigation_callback(update, context):
         return
     handlers = {"day": day_cmd, "weeks": weeks_cmd, "report": report_cmd, "store": store_cmd,
                 "wow": wow_menu, "week": week_cmd, "mom": mom_cmd, "yoy": yoy_cmd,
-                "mini": mini_trend_cmd, "forecast": forecast_cmd, "focus": focus_cmd,
+                "mini": mini_trend_cmd, "closemonth": closing_cmd, "forecast": forecast_cmd, "focus": focus_cmd,
                 "focus_day": focus_day_cmd, "categories": categories_cmd, "sync": sync_cmd, "catsync": categories_sync_cmd,
                 "status": status, "dates": dates_cmd, "test": private_test_menu,
                 "group_test": group_test, "group_week_test": group_week_test,
@@ -4375,6 +4375,7 @@ async def setup_commands(app):
     await app.bot.set_my_commands([
         BotCommand("menu", "📋 Головне меню"),
         BotCommand("focus_day", "🎯 Фокуси за обрану дату"),
+        BotCommand("closemonth", "🎯 До закриття місяця"),
         BotCommand("sync", "🔄 Оновити дані"),
         BotCommand("cancel", "Скасувати введення дати"),
     ])
@@ -4548,7 +4549,7 @@ def group_report_text(day):
 
 
 # Private on-demand mini report: cumulative pace required for 95/100/110%.
-def mini_trend_report(store=None):
+def mini_trend_report(store=None, closing=False):
     frames = daily_frames()
     if not frames:
         return "⚪ Немає завантажених звітів продажів. Онови дані через /sync."
@@ -4585,6 +4586,11 @@ def mini_trend_report(store=None):
              f"📅 Дані станом на {day:%d.%m.%Y} (накопичувально)",
              f"Темп: {day.day} із {days} днів місяця.",
              "Розрив = сума, яку потрібно додати до поточного факту, щоб зараз іти за графіком на відповідний % місячного плану."]
+    if closing:
+        lines = [f"🎯 ДО ЗАКРИТТЯ МІСЯЦЯ — {store or 'РЕГІОН'}",
+                 f"📅 Дані станом на {day:%d.%m.%Y} (накопичувально)",
+                 f"Календарних днів після дати звіту: {days-day.day}."]
+    totals = {}
     if rate is not None:
         lines.append(f'💱 Курс 1С: {rate:g} грн/$ (вкладка {rate_date:%d.%m.%Y})')
     else:
@@ -4611,25 +4617,49 @@ def mini_trend_report(store=None):
         if plan <= 0:
             lines.extend(["", f"{label}: план відсутній або нульовий."])
             continue
+        totals[metric] = (actual, plan)
         trend = actual * days / (day.day * plan) * 100
         lines.extend(["", f"{label}", f"Факт: {both(actual)} | План: {both(plan)}", f"Поточний тренд: {trend:.1f}%"])
+        if closing:
+            lines[-1] = f"Фактичне виконання: {actual / plan * 100:.2f}%"
         for threshold in (95, 100, 110):
-            pace = plan * (threshold / 100) * day.day / days
+            pace = plan * (threshold / 100) * (1 if closing else day.day / days)
             deficit = max(0.0, pace - actual)
             surplus = max(0.0, actual - pace)
             if deficit > 0.005:
                 lines.append(f"До {threshold}%: бракує {both(deficit)}")
+                if closing and days > day.day:
+                    lines.append(f"  На день: {both(deficit / (days-day.day))}")
             else:
                 lines.append(f"До {threshold}%: розрив {both(0)}" + (f" (випередження {both(surplus)})" if surplus > 0.005 else ""))
+    if closing:
+        lines.extend(["", "🏆 КПІ — АКСЕСУАРИ + ПОСЛУГИ"])
+        if "accessories" in totals and "services" in totals:
+            a, ap = totals["accessories"]
+            v, vp = totals["services"]
+            kpi = (a/ap + v/vp)*50
+            lines.append(f"Фактичне виконання: {kpi:.2f}%")
+            lines.append(f"Поточний тренд: {kpi*days/day.day:.2f}%")
+            for target in (95, 100, 110):
+                if kpi >= target:
+                    lines.append(f"🟢 {target}% — виконано")
+                else:
+                    needed = max(0, (2*target/100-a/ap)*vp-v)
+                    lines.append(f"До {target}%: {target-kpi:.2f} п.п.; послуг {both(needed)} за незмінного факту аксесуарів")
+        else:
+            lines.append("Недостатньо даних для розрахунку КПІ.")
+        lines.extend(["", "ℹ️ Залишки до повного місячного плану, без прив’язки до темпу. На день — за календарними днями після дати звіту."])
+        return "\n".join(lines)
     lines.extend(["", "ℹ️ Це розрив до планового темпу на дату звіту, а не сума, яку треба продати до кінця місяця."])
     return "\n".join(lines)
 
 
-def mini_trend_keyboard():
+def mini_trend_keyboard(closing=False):
+    prefix = "closemonth" if closing else "mini"
     stores = STORE_ORDER
-    buttons = [[InlineKeyboardButton("🌐 Увесь регіон", callback_data="mini:all")]]
+    buttons = [[InlineKeyboardButton("🌐 Увесь регіон", callback_data=f"{prefix}:all")]]
     for i in range(0, len(stores), 2):
-        buttons.append([InlineKeyboardButton(stores[j].replace("Київ-", ""), callback_data=f"mini:{j}") for j in range(i, min(i+2, len(stores)))])
+        buttons.append([InlineKeyboardButton(stores[j].replace("Київ-", ""), callback_data=f"{prefix}:{j}") for j in range(i, min(i+2, len(stores)))])
     return InlineKeyboardMarkup(buttons)
 
 
@@ -4640,13 +4670,22 @@ async def mini_trend_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(mini_trend_report(), reply_markup=mini_trend_keyboard())
 
 
+async def closing_cmd(update, context):
+    if not is_owner(update):
+        await update.message.reply_text("Цей звіт доступний лише власнику бота.")
+        return
+    report = await asyncio.to_thread(mini_trend_report, None, True)
+    await update.message.reply_text(report, reply_markup=mini_trend_keyboard(True))
+
+
 async def mini_trend_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if not is_owner(update):
         await query.answer("Доступ заборонено", show_alert=True)
         return
     await query.answer()
-    key = query.data.split(":", 1)[1]
+    prefix, key = query.data.split(":", 1)
+    closing = prefix == "closemonth"
     if key == "all":
         store = None
     else:
@@ -4655,9 +4694,9 @@ async def mini_trend_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         store = STORE_ORDER[idx]
     try:
-        report = await asyncio.to_thread(mini_trend_report, store)
+        report = await asyncio.to_thread(mini_trend_report, store, closing)
         try:
-            await query.edit_message_text(report, reply_markup=mini_trend_keyboard())
+            await query.edit_message_text(report, reply_markup=mini_trend_keyboard(closing))
         except BadRequest as exc:
             # Telegram rejects a no-op edit when the same selection is pressed twice.
             if "message is not modified" in str(exc).lower():
@@ -4684,7 +4723,8 @@ def main():
     app.add_handler(CommandHandler("forecast", forecast_cmd))
     app.add_handler(CallbackQueryHandler(categories_callback, pattern=r"^cat:(store|source|cat|page|back|report|period|periodpick|periodpage|periodback|forecast):"))
     app.add_handler(CommandHandler("mini", mini_trend_cmd))
-    app.add_handler(CallbackQueryHandler(mini_trend_choice, pattern=r"^mini:(all|[0-9]+)$"))
+    app.add_handler(CommandHandler("closemonth", closing_cmd))
+    app.add_handler(CallbackQueryHandler(mini_trend_choice, pattern=r"^(mini|closemonth):(all|[0-9]+)$"))
     app.add_handler(CommandHandler("mom", mom_cmd))
     app.add_handler(CallbackQueryHandler(mom_choice, pattern=r"^mom:(new|old|mode|run):"))
     app.add_handler(CommandHandler("wow", wow_menu))
